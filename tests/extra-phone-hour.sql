@@ -8,9 +8,11 @@ create temp view test_profiles as
          '00000000-0000-0000-0000-000000000002'::uuid as sibling,
          '00000000-0000-0000-0000-000000000003'::uuid as custom_kid,
          '00000000-0000-0000-0000-000000000004'::uuid as mom,
-         '00000000-0000-0000-0000-000000000005'::uuid as dad;
+         '00000000-0000-0000-0000-000000000005'::uuid as dad,
+         '00000000-0000-0000-0000-000000000006'::uuid as gran;
 
 insert into fam_users select dad,'dad',null from test_profiles;
+insert into fam_users select gran,'gran',null from test_profiles;
 
 create function pg_temp.buy(buyer uuid, at_time timestamptz, gold boolean default false)
 returns boolean language plpgsql as $$
@@ -45,6 +47,12 @@ select pg_temp.check_case('pending request adds no time', $$select pg_temp.buy(k
 select pg_temp.check_case('child cannot approve', $$update fam_extra_phone_hours set status='approved', approved_by=child_id$$,
   'extra_phone_parent_required');
 select pg_temp.check_case('child cannot deny', $$update fam_extra_phone_hours set status='denied', denied_by=child_id$$,
+  'extra_phone_parent_required');
+select pg_temp.check_case('gran cannot approve extra phone hours', $$update fam_extra_phone_hours
+  set status='approved', approved_by=(select gran from test_profiles) where status='pending'$$,
+  'extra_phone_parent_required');
+select pg_temp.check_case('gran cannot deny extra phone hours', $$update fam_extra_phone_hours
+  set status='denied', denied_by=(select gran from test_profiles) where status='pending'$$,
   'extra_phone_parent_required');
 select pg_temp.check_case('request date and child are immutable', $$update fam_extra_phone_hours set day_date='2026-12-08'$$,
   'extra_phone_invalid_transition');
@@ -109,8 +117,13 @@ select pg_temp.check_case('at EDT midnight next day gets only custom cap', $$sel
 select pg_temp.check_case('EDT second ticket next day still exceeds custom cap', $$select pg_temp.buy(custom_kid,'2026-07-12 05:00Z') from test_profiles$$,
   'weekend_cap_exceeded');
 
-insert into fam_no_school_days(day_date,status,requested_by,approved_by)
-select '2026-12-07','approved',kid,mom from test_profiles;
+insert into fam_no_school_days(day_date,status,requested_by)
+select '2026-12-07','pending',kid from test_profiles;
+update fam_no_school_days set status='approved',approved_by=gran from test_profiles
+where day_date='2026-12-07';
+select pg_temp.check_case('gran can still approve No School Day', $$select exists (
+  select 1 from fam_no_school_days,test_profiles
+  where day_date='2026-12-07' and status='approved' and approved_by=gran)$$);
 select pg_temp.check_case('approved No School Day still allows purchase', $$select pg_temp.buy(kid,'2026-12-07 19:00Z') from test_profiles$$);
 select pg_temp.request(kid,'2026-12-08') from test_profiles;
 update fam_extra_phone_hours set status='approved',approved_by=dad from test_profiles

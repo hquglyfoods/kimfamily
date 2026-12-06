@@ -42,7 +42,7 @@ begin
   if new.status = 'approved' then
     if new.denied_by is not null or not exists (
       select 1 from public.fam_users
-      where id = new.approved_by and role in ('dad', 'mom', 'gran')
+      where id = new.approved_by and role in ('dad', 'mom')
     ) then
       raise exception 'extra_phone_parent_required';
     end if;
@@ -50,7 +50,7 @@ begin
   elsif new.status = 'denied' then
     if new.approved_by is not null or not exists (
       select 1 from public.fam_users
-      where id = new.denied_by and role in ('dad', 'mom', 'gran')
+      where id = new.denied_by and role in ('dad', 'mom')
     ) then
       raise exception 'extra_phone_parent_required';
     end if;

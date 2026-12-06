@@ -5,6 +5,7 @@ const test = require('node:test');
 
 const html = readFileSync(new URL('../app/index.html', 'file://' + __filename), 'utf8');
 const helpers = html.slice(html.indexOf('const WEEKEND_CAP_MIN'), html.indexOf('/* ===== 티켓 타이머'));
+const parentRole = html.match(/^function isParent.*$/m)[0];
 const guard = html.slice(html.indexOf('async function guard('), html.indexOf('async function giveStamp('));
 const pendingCopy = '엄마 아빠 확인을 기다리고 있어요.';
 const item = { id: 'phone', weekend_only: true, timer_minutes: 60 };
@@ -12,11 +13,13 @@ const item = { id: 'phone', weekend_only: true, timer_minutes: 60 };
 function client(now = '2026-12-06T01:00:00Z', { noSchool, role = 'child', minutes = 120, settings } = {}) {
   const kid = { id: 'kid', role, settings, display_name: '테스트아이' };
   const parent = { id: 'parent', role: 'dad', display_name: '테스트아빠' };
+  const mom = { id: 'mom', role: 'mom' };
+  const gran = { id: 'gran', role: 'gran' };
   const messages = [], notifications = [], renders = [], inserts = [];
   const context = vm.createContext({
     Date: class extends Date { static now() { return Date.parse(now); } },
     BUSY: false, OFFLINE: false,
-    ME: kid, USERS: [kid, parent], item,
+    ME: kid, USERS: [kid, parent, mom, gran], PARENTS: [parent, mom, gran], item,
     STATE: {
       tickets: Array.from({ length: minutes / 60 }, () => ({
         child_id: kid.id, item_id: item.id, purchased_at: now,
@@ -27,10 +30,8 @@ function client(now = '2026-12-06T01:00:00Z', { noSchool, role = 'child', minute
     },
     esc: String,
     nameOf: () => kid.display_name,
-    isParent: user => ['dad', 'mom', 'gran'].includes(user.role),
     toast: (_, message) => messages.push(message),
     render: () => renders.push(run('childExtraPhoneCard()')),
-    notifyParents: async (...notification) => notifications.push(notification),
     notify: async (...notification) => notifications.push(notification),
     refresh: async () => {},
     sb: { from(table) {
@@ -42,7 +43,7 @@ function client(now = '2026-12-06T01:00:00Z', { noSchool, role = 'child', minute
     } },
   });
   const run = code => vm.runInContext(code, context);
-  run(helpers + guard);
+  run(parentRole + helpers + guard);
   return { run, context, messages, notifications, renders, inserts, parent };
 }
 
@@ -62,6 +63,7 @@ for (const [label, now, options, expectedDay] of [
       child_id: 'kid', requested_by: 'kid', status: 'pending', day_date: expectedDay,
     });
     assert.equal(notifications.length, 1);
+    assert.deepEqual(Array.from(notifications[0][0]), ['parent', 'mom']);
     assert.ok(run('childExtraPhoneCard()').includes(pendingCopy));
   });
 }
@@ -132,18 +134,16 @@ test('approval hides the card, allows stamps again, and stacking is scoped to ch
   assert.equal(run('kidRule(ME.id).cap'), 210);
 });
 
-for (const role of ['dad', 'mom', 'gran']) {
+for (const role of ['dad', 'mom']) {
   test(`${role} sees dated cap and can approve or deny once, notifying only the child`, async () => {
     const { run, context, messages, notifications, parent } = client();
     run("STATE.extraPhoneHours=[{id:'request',child_id:ME.id,day_date:nyDayKey(),status:'pending'}]");
+    context.ME = { ...parent, role };
     const card = run('parentExtraPhoneCard()');
     assert.match(card, /테스트아이.*2026-12-05/);
     assert.match(card, /120분 구매 · 현재 한도 120분/);
     assert.match(card, /오늘 한도가 180분/);
     assert.match(card, />승인<.*\n.*>거절</);
-    await run("decideExtraPhoneHour('request',true)");
-    assert.equal(notifications.length, 0);
-    context.ME = { ...parent, role };
     const decisions = [];
     const alreadyDecided = new Set();
     context.sb.from = table => {
@@ -178,6 +178,36 @@ for (const role of ['dad', 'mom', 'gran']) {
     assert.match(notifications[1][3], /오늘은/);
   });
 }
+
+for (const role of ['gran', 'child']) {
+  test(`${role} cannot see the review card or submit either decision`, async () => {
+    const { run, context, notifications } = client(undefined, { role });
+    run("STATE.extraPhoneHours=[{id:'request',child_id:'kid',day_date:nyDayKey(),status:'pending'}]");
+    assert.equal(run('isParent(ME)'), role === 'gran');
+    let requests = 0;
+    context.sb.from = () => { requests++; };
+    const card = run('parentExtraPhoneCard()');
+    await run("decideExtraPhoneHour('request',true)");
+    await run("decideExtraPhoneHour('request',false)");
+    assert.deepEqual({ card, requests }, { card: '', requests: 0 });
+    assert.equal(notifications.length, 0);
+  });
+}
+
+test('gran still sees and approves a No School Day from the parent card', async () => {
+  const { run, context } = client(undefined, { role: 'gran' });
+  run("STATE.noSchoolDays=[{id:'day',day_date:'2026-12-07',requested_by:'child',status:'pending'}]");
+  assert.match(run('parentNoSchoolCard()'), /decideNoSchoolDay\('day',true\)/);
+  let update;
+  context.ME = { id: 'gran', role: 'gran' };
+  context.KIDS = [{ id: 'child' }];
+  context.sb.from = table => ({ update(decision) {
+    update = { table, ...decision };
+    return { eq: () => ({ eq: () => ({ select: async () => ({ data: [{ day_date: '2026-12-07' }] }) }) }) };
+  } });
+  await run("decideNoSchoolDay('day',true)");
+  assert.deepEqual(update, { table: 'fam_no_school_days', status: 'approved', approved_by: 'gran' });
+});
 
 test('core refresh loads current approvals and historical pending reviews across NY midnight', async () => {
   const { run, context, parent } = client('2026-12-06T15:00:00Z');
