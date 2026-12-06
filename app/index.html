@@ -118,6 +118,12 @@ main{padding:2px 18px 10px}
 .sBtn.red{background:var(--coral);box-shadow:0 3px 0 #C93A50}
 .sBtn.grape{background:var(--grape);box-shadow:0 3px 0 #4E35AB}
 .sBtn.gray{background:#C9C3DB;box-shadow:0 3px 0 #A79FC4}
+.extraPhoneCard .sBtn{min-height:44px;color:#192C28}
+.extraPhoneCard .sBtn.gray{color:#2B2440}
+.extraPhoneCard p{margin:4px 0;color:#665D7C}
+.extraPhoneCard .extraActions{display:flex;gap:8px;margin-top:8px}
+.extraPhoneCard .extraRequest{width:100%;margin-top:8px}
+.extraPhoneCard .extraReview{margin-top:12px;overflow-wrap:anywhere}
 .stTag{font-size:11.5px;font-weight:700;border-radius:8px;padding:2px 7px;vertical-align:2px;margin-left:6px}
 .st-assigned{background:var(--grape-soft);color:var(--grape)}
 .st-done{background:var(--gold-soft);color:#B07500}
@@ -627,7 +633,7 @@ const VAPID_PUBLIC='BG78jPzaPRbWS-MyP2_rBWwnPGtaO-0kBWSmwXyp4gVPk-QqD5VOU76jOQmT
 
 const $=id=>document.getElementById(id);
 const esc=s=>(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let ME=null, USERS=[], KIDS=[], PARENTS=[], VIEW='home', STATE={balances:{},warnings:[],kings:[],tasks:[],tickets:[],notis:[],items:[],events:[],reports:[],noSchoolDays:[]};
+let ME=null, USERS=[], KIDS=[], PARENTS=[], VIEW='home', STATE={balances:{},warnings:[],kings:[],tasks:[],tickets:[],notis:[],items:[],events:[],reports:[],noSchoolDays:[],extraPhoneHours:[],extraPhonePastUsage:{}};
 
 async function sha256(t){const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(t));
   return[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('');}
@@ -768,7 +774,8 @@ async function refresh(){
   }
 }
 async function refreshCore(){
-  const [ev,wn,kg,tk,tc,nt,it,rp,stk,sad,msn,run,inv,strk,fin,gld,allIt,balV,sbalV,tkOpen,ns]=await Promise.all([
+  const today=nyDayKey();
+  const [ev,wn,kg,tk,tc,nt,it,rp,stk,sad,msn,run,inv,strk,fin,gld,allIt,balV,sbalV,tkOpen,ns,extra]=await Promise.all([
     sb.from('fam_stamp_events').select('*').order('created_at',{ascending:false}).limit(300),
     sb.from('fam_warnings').select('*').order('created_at',{ascending:false}),
     sb.from('fam_king_warnings').select('*').order('created_at',{ascending:false}),
@@ -790,14 +797,45 @@ async function refreshCore(){
     sb.from('fam_sticker_balances').select('*'),
     sb.from('fam_tasks').select('*').neq('status','confirmed').order('created_at',{ascending:false}),
     sb.from('fam_no_school_days').select('*').or('status.eq.pending,and(status.eq.approved,day_date.gte.'+nyDayKey()+')').order('day_date'),
+    sb.from('fam_extra_phone_hours').select('*').or('status.eq.pending,and(status.eq.approved,day_date.gte.'+today+')').order('day_date'),
   ]);
   if(ev.error||balV.error) throw new Error('network');
+  // Historical pending requests may be older than the Home screen's recent ticket list.
+  const pastRequests=isParent(ME)?(extra.data||[]).filter(r=>r.status==='pending'&&r.day_date<today):[];
+  const pastDays=[...new Set(pastRequests.map(r=>r.day_date))];
+  const [pastExtras,pastTickets]=await Promise.all([
+    pastDays.length
+      ?sb.from('fam_extra_phone_hours').select('*').eq('status','approved').in('day_date',pastDays)
+      :{data:[]},
+    Promise.all(pastDays.map(async day=>{
+      const start=Date.parse(day+'T00:00:00Z');
+      // New York midnight is within this UTC window in both EST and EDT.
+      const end=new Date(start+30*3600000).toISOString();
+      const children=pastRequests.filter(r=>r.day_date===day).map(r=>r.child_id);
+      const {data,error}=await sb.from('fam_tickets').select('child_id,item_id,paid_gold,purchased_at')
+        .in('child_id',children).gte('purchased_at',new Date(start).toISOString()).lt('purchased_at',end);
+      return {day,data,error};
+    })),
+  ]);
   STATE.events=ev.data||[];STATE.warnings=wn.data||[];STATE.kings=kg.data||[];
   const seen=new Set();
   STATE.tasks=[...(tkOpen.data||[]),...(tk.data||[])].filter(x=>seen.has(x.id)?false:seen.add(x.id));STATE.tickets=tc.data||[];STATE.notis=nt.data||[];STATE.items=it.data||[];
   STATE.reports=rp.data||[];STATE.stickers=stk.data||[];STATE.sads=sad.data||[];
   STATE.missions=msn.data||[];STATE.runs=run.data||[];STATE.invests=inv.data||[];STATE.streaks=strk.data||[];STATE.fines=fin.data||[];STATE.golds=gld.data||[];STATE.allItems=allIt.data||[];
   if(!ns.error)STATE.noSchoolDays=ns.data||[];
+  if(!extra.error){
+    const historical=pastExtras.error
+      ?STATE.extraPhoneHours.filter(r=>r.status==='approved'&&pastDays.includes(r.day_date))
+      :pastExtras.data;
+    STATE.extraPhoneHours=[...(extra.data||[]),...historical];
+    STATE.extraPhonePastUsage={};
+    for(const {day,data,error} of pastTickets){
+      if(error)continue;
+      for(const r of pastRequests.filter(r=>r.day_date===day)){
+        STATE.extraPhonePastUsage[r.id]=weekendUsedOnDay(r.child_id,day,data);
+      }
+    }
+  }
   STATE.balances={};STATE.stickerBal={};
   // 잔액은 DB가 전체 원장을 합산한 값을 쓴다.
   // (이벤트 목록은 최근 300건만 불러오므로 그것으로 합산하면 오래된 적립이 누락된다)
@@ -824,7 +862,7 @@ function saveOffline(){
       users:USERS.map(u=>({id:u.id,display_name:u.display_name,role:u.role,emoji:u.emoji,avatar_url:u.avatar_url,settings:u.settings})),
       state:{events:STATE.events,warnings:STATE.warnings,kings:STATE.kings,tasks:STATE.tasks,
         tickets:STATE.tickets,notis:STATE.notis,items:STATE.items,reports:STATE.reports,
-        stickers:STATE.stickers,sads:STATE.sads,allItems:STATE.allItems,noSchoolDays:STATE.noSchoolDays,
+        stickers:STATE.stickers,sads:STATE.sads,allItems:STATE.allItems,noSchoolDays:STATE.noSchoolDays,extraPhoneHours:STATE.extraPhoneHours,extraPhonePastUsage:STATE.extraPhonePastUsage,
         balances:STATE.balances,stickerBal:STATE.stickerBal}
     }));
   }catch(e){}
@@ -2279,21 +2317,24 @@ function isShopWeekend(d=Date.now()){
   return isWeekend(d)||familyNoSchool(nyDayKey(d))?.status==='approved';
 }
 function weekendUsedMin(id,d=Date.now()){
-  const today=nyDayKey(d);
-  return STATE.tickets.filter(t=>t.child_id===id&&t.purchased_at
+  return weekendUsedOnDay(id,nyDayKey(d));
+}
+function weekendUsedOnDay(id,today,tickets=STATE.tickets){
+  return tickets.filter(t=>t.child_id===id&&t.purchased_at
       &&nyDayKey(t.purchased_at)===today&&!t.paid_gold)
     .reduce((s,t)=>{
       const it=(STATE.allItems||STATE.items).find(x=>x.id===t.item_id);
       return s+(it?.weekend_only?Number(it.timer_minutes??60):0);
     },0);
 }
-function kidRule(id){
+function kidRule(id,day=nyDayKey()){
   const s=USERS.find(x=>x.id===id)?.settings||{};
-  return {weekdayOk:String(s.weekday_ok)==='true',cap:Number(s.daily_cap_min??WEEKEND_CAP_MIN)};
+  const approved=(STATE.extraPhoneHours||[]).filter(r=>r.child_id===id&&r.day_date===day&&r.status==='approved');
+  return {weekdayOk:String(s.weekday_ok)==='true',cap:Number(s.daily_cap_min??WEEKEND_CAP_MIN)+EXTRA_PHONE_MIN*approved.length};
 }
 function weekendBlock(it,d=Date.now()){
   if(!it?.weekend_only)return null;
-  const r=kidRule(ME.id);
+  const r=kidRule(ME.id,nyDayKey(d));
   if(!isShopWeekend(d)&&!r.weekdayOk)return {why:'weekday'};
   const used=weekendUsedMin(ME.id,d), add=Number(it.timer_minutes??60);
   if(used+add>r.cap)return {why:'cap',cap:r.cap};
@@ -2378,6 +2419,91 @@ async function decideNoSchoolDay(id,approved){await guard(async()=>{
   toast('🗓️',title);
   await refresh();
 });}
+const EXTRA_PHONE_MIN=60;
+const EXTRA_PHONE_PENDING='엄마 아빠 확인을 기다리고 있어요.';
+let extraPhoneSubmitting=null;
+function canDecideExtraPhoneHour(user){return user?.role==='dad'||user?.role==='mom';}
+function extraPhonePending(id,day){
+  return (extraPhoneSubmitting?.child_id===id&&extraPhoneSubmitting.day_date===day)
+    || (STATE.extraPhoneHours||[]).some(r=>r.child_id===id&&r.day_date===day&&r.status==='pending');
+}
+function canRequestExtraPhoneHour(now){
+  return !isParent(ME)&&isShopWeekend(now)&&weekendUsedMin(ME.id,now)>=kidRule(ME.id,nyDayKey(now)).cap;
+}
+function childExtraPhoneCard(){
+  const now=Date.now();
+  if(!canRequestExtraPhoneHour(now))return '';
+  const pending=extraPhonePending(ME.id,nyDayKey(now));
+  return `<div class="card extraPhoneCard"><h3>📱 휴대폰 시간 더 사기</h3>
+    ${pending?`<p role="status">${EXTRA_PHONE_PENDING}</p>`:`<p>오늘 살 수 있는 시간을 다 샀어요.</p>
+      <button class="sBtn mint extraRequest" onclick="requestExtraPhoneHour()">1시간 더 허락 요청</button>`}
+  </div>`;
+}
+async function requestExtraPhoneHour(){await guard(async()=>{
+  const now=Date.now(), day=nyDayKey(now);
+  if(!canRequestExtraPhoneHour(now)||extraPhonePending(ME.id,day))return;
+  const request={child_id:ME.id,day_date:day,status:'pending',requested_by:ME.id};
+  extraPhoneSubmitting=request;
+  render();
+  try{
+    const {data,error}=await sb.from('fam_extra_phone_hours').insert(request).select('id,child_id,day_date,status').single();
+    if(error){
+      if(error.code==='23505'){
+        await refresh();
+        toast('📱',EXTRA_PHONE_PENDING);
+      }else toast('📱','신청하지 못했어요. 다시 시도해 주세요.');
+      return;
+    }
+    if(!STATE.extraPhoneHours.some(r=>r.id===data.id))STATE.extraPhoneHours.push(data);
+  }finally{
+    extraPhoneSubmitting=null;
+    render();
+  }
+  toast('📱','신청했어요. 엄마 아빠가 확인할 거예요.');
+  try{
+    await notify(PARENTS.filter(canDecideExtraPhoneHour).map(p=>p.id),'📱',`${ME.display_name} 님의 휴대폰 시간 신청`,'1시간 더 살 수 있게 허락할지 확인해 주세요.','info');
+  }finally{await refresh();}
+});}
+function parentExtraPhoneCard(){
+  if(!canDecideExtraPhoneHour(ME))return '';
+  const pending=(STATE.extraPhoneHours||[]).filter(r=>r.status==='pending');
+  if(!pending.length)return '';
+  const today=nyDayKey();
+  return `<div class="card extraPhoneCard"><h3>📱 휴대폰 시간 더 사기 신청</h3>
+    ${pending.map(r=>{
+      const cap=kidRule(r.child_id,r.day_date).cap;
+      const used=r.day_date===today?weekendUsedOnDay(r.child_id,today):STATE.extraPhonePastUsage?.[r.id];
+      return `<div class="extraReview">
+        <div><strong>${esc(nameOf(r.child_id))}</strong> · ${esc(r.day_date)}</div>
+        <p>${used==null?'구매 시간 확인 불가':used+'분 구매'} · 현재 한도 ${cap}분</p>
+        <p>승인하면 ${r.day_date===today?'오늘':'신청 날짜의'} 한도가 ${cap+EXTRA_PHONE_MIN}분이에요.</p>
+        <div class="extraActions">
+          <button class="sBtn mint" onclick="decideExtraPhoneHour('${r.id}',true)">승인</button>
+          <button class="sBtn gray" onclick="decideExtraPhoneHour('${r.id}',false)">거절</button>
+        </div>
+      </div>`;
+    }).join('')}
+  </div>`;
+}
+async function decideExtraPhoneHour(id,approved){
+  if(!canDecideExtraPhoneHour(ME))return;
+  await guard(async()=>{
+    const decision=approved?{status:'approved',approved_by:ME.id}:{status:'denied',denied_by:ME.id};
+    const {data,error}=await sb.from('fam_extra_phone_hours').update(decision)
+      .eq('id',id).eq('status','pending').select('child_id,day_date');
+    if(error){toast('📱','처리하지 못했어요. 다시 시도해 주세요.');return;}
+    if(!data.length){toast('📱','이미 확인한 신청이에요.');await refresh();return;}
+    const row=data[0], today=row.day_date===nyDayKey();
+    const title=approved?'휴대폰 시간 신청이 승인됐어요':'휴대폰 시간 신청이 거절됐어요';
+    const body=approved
+      ?(today?'오늘 휴대폰 시간을 1시간 더 살 수 있어요. 살 때 스탬프는 그대로 써요.'
+        :`${row.day_date} 휴대폰 시간 신청이 승인됐어요. 그날 한도에만 1시간이 추가돼요.`)
+      :(today?'오늘은 휴대폰 시간을 더 살 수 없어요.':`${row.day_date} 신청이 거절됐어요.`);
+    toast('📱',title);
+    try{await notify([row.child_id],'📱',title,body,'shop');}
+    finally{await refresh();}
+  });
+}
 /* ===== 티켓 타이머 =====
    부모가 사용 처리한 순간부터 시작. 종료 시각을 저장해 두므로 앱을 닫아도 정확하다. */
 function activeTimers(id){
@@ -2630,7 +2756,7 @@ function repItem(r,parentBtns=false){
 
 /* ---- parent home ---- */
 function parentHome(){
-  let h=offlineBanner()+notiBanner()+parentNoSchoolCard();
+  let h=offlineBanner()+notiBanner()+parentNoSchoolCard()+parentExtraPhoneCard();
   const kingsAll=STATE.kings.filter(k=>k.status==='active');
   kingsAll.forEach(k=>{
     h+=`<div class="kingBanner"><span class="k">🚨</span><div style="flex:1"><div class="t">${esc(nameOf(k.child_id))} 왕 워닝!</div>
@@ -2771,7 +2897,7 @@ function childShop(){
   const b=bal(ME.id);
   let h=`<div class="card" style="display:flex;align-items:center;justify-content:space-between">
     <h3 style="margin:0">🛍️ 스탬프 상점</h3><span class="pill gold" style="font-size:15px;padding:6px 12px">⭐ ${b}개</span></div>`;
-  h+=childNoSchoolCard(today);
+  h+=childExtraPhoneCard()+childNoSchoolCard(today);
   const wCnt=activeWarns(ME.id).length, sCnt=activeSads(ME.id).length, fCnt=activeFines(ME.id).length;
   const gb=goldBal(ME.id);
   h+=`<div class="card goldCard">
@@ -3858,7 +3984,7 @@ function subscribeRealtime(){
         try{new Notification(n.emoji+' '+n.title,{body:n.body||''});}catch(e){}}
       refreshSoon(); // 알림이 오면 화면 수치도 즉시 갱신
     });
-  ['fam_tasks','fam_tickets','fam_reports','fam_sticker_events','fam_stamp_events','fam_warnings','fam_king_warnings','fam_store_items','fam_sads','fam_missions','fam_mission_runs','fam_investments','fam_streak_days','fam_fines','fam_gold_events','fam_no_school_days']
+  ['fam_tasks','fam_tickets','fam_reports','fam_sticker_events','fam_stamp_events','fam_warnings','fam_king_warnings','fam_store_items','fam_sads','fam_missions','fam_mission_runs','fam_investments','fam_streak_days','fam_fines','fam_gold_events','fam_no_school_days','fam_extra_phone_hours']
     .forEach(tbl=>ch.on('postgres_changes',{event:'*',schema:'public',table:tbl},()=>refreshSoon()));
   // 다른 기기에서 알림을 읽으면 이 기기의 뱃지도 함께 내려간다
   ch.on('postgres_changes',{event:'UPDATE',schema:'public',table:'fam_notifications',filter:`user_id=eq.${ME.id}`},
